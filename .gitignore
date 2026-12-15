@@ -1,0 +1,8 @@
+servers/nodes.tsv
+logs/
+state/
+*.log
+*.env
+*.cert
+*.key
+*.pem
