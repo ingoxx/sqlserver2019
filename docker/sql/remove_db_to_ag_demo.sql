@@ -1,0 +1,5 @@
+-- 把db加入到AG
+USE [master]
+
+-- ALTER AVAILABILITY GROUP [ClusterAG_111] ADD DATABASE [MGCenter_111]
+

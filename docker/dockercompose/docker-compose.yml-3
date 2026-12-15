@@ -1,0 +1,31 @@
+services:
+  mssql-3:
+    image: gotec007/sqlserver-2019:v2
+    container_name: mssql-3
+    hostname: mssql-3
+    privileged: true
+    restart: always
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: "MyC0am9l&xP@sFsw0rd"
+    ports:
+      - "1433:1433"
+    volumes:
+      # 注意这几个挂载目录的顺序虽然在原脚本里换了位置，但在 YAML 里效果是一模一样的
+      - /nas/dbbak/db-3:/db            # 映射为 db-3
+      - /log:/log
+      - /data/mssql/data:/var/opt/mssql/data
+      - /data/mssql/log:/var/opt/mssql/log
+      - /data/mssql/secrets:/var/opt/mssql/secrets
+    extra_hosts:
+      # 将 mssql-1, 2, 4 加到 hosts 中
+      - "mssql-1:172.100.100.11"
+      - "mssql-2:172.100.100.12"
+      - "mssql-4:172.100.100.14"
+    networks:
+      mnt:
+        ipv4_address: 172.100.100.13   # 指定固定 IP 为 13
+
+networks:
+  mnt:
+    external: true                     # 声明这是一个外部已创建的网络

@@ -1,0 +1,32 @@
+services:
+  mssql-1:
+    image: gotec007/sqlserver-2019:v2
+    container_name: mssql-1
+    hostname: mssql-1
+    privileged: true
+    restart: always
+    environment:
+      # 密码中含有特殊字符（&、@），在 YAML 中建议使用双引号包裹以防解析错误
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: "MyC0am9l&xP@sFsw0rd"
+    ports:
+      - "1433:1433"
+    volumes:
+      - /data/mssql/data:/var/opt/mssql/data
+      - /data/mssql/log:/var/opt/mssql/log
+      - /data/mssql/secrets:/var/opt/mssql/secrets
+      - /nas/dbbak/db-1:/db
+    extra_hosts:
+      # 对应原本的 --add-host 参数
+      - "mssql-2:172.100.100.12"
+      - "mssql-3:172.100.100.13"
+      - "mssql-4:172.100.100.14"
+    networks:
+      mnt:
+        # 对应原本的 --ip 参数
+        ipv4_address: 172.100.100.11
+
+networks:
+  mnt:
+    # 对应原本的 --net mnt。external: true 表示该网络已经在外部创建好，由 docker 直接挂载，Compose 不会再去新建它
+    external: true
