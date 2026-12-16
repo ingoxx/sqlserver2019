@@ -51,6 +51,9 @@ BACKUP_MOUNT="/nas"
 EXTRA_LOG_MOUNT="/log"
 SQL_MEMORY_LIMIT_MB="0" # 0 表示使用 SQL Server 默认内存策略；4G 内存测试节点建议改为 2048。
 
+# 修改Docker Root Dir
+DOCKER_VOL_DIR="/data/docker"
+
 AG_DBS=("MGCenter" "MGGame" "MGMatch" "MGStock" "MGUsers")
 LOG_AG_DBS=("MGActivity" "MGLog")
 NON_AG_DBS=("MGActivity" "MGLog")
