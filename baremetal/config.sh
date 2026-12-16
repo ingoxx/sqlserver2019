@@ -41,7 +41,7 @@ LOG_AG_DBS=("MGActivity" "MGLog")
 NON_AG_DBS=("MGActivity" "MGLog")
 DATABASES=(
     "MGCenter|MGCenter.bak||"
-    "MGGame|MGGame.bak|/data/mssql/data|/data/mssql/data"
+    "MGGame|MGGame.bak||"
     "MGMatch|MGMatch.bak||"
     "MGStock|MGStock.bak||"
     "MGUsers|MGUsers.bak||"
