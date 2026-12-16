@@ -54,12 +54,27 @@ load_sa_credentials() {
     [[ -n "${SA_PASS:-}" ]] || prompt_sa_password
 }
 
+save_ag_secrets() {
+    local cert_password=$1 login_password=$2 cert_name=${3:-$AG_CERT_NAME}
+    (
+        umask 077
+        {
+            printf 'SAVED_AG_NAME=%q\n' "$AG_NAME"
+            printf 'SAVED_AG_CERT_NAME=%q\n' "$cert_name"
+            printf 'CERT_PASSWORD=%q\n' "$cert_password"
+            printf 'AG_LOGIN_PASSWORD=%q\n' "$login_password"
+        } > "$AG_SECRET_FILE"
+    )
+    chmod 600 "$AG_SECRET_FILE"
+}
+
 get_ag_secrets() {
     local cert_password login_password
     if [[ -s "$AG_SECRET_FILE" ]]; then
         [[ -f "$AG_SECRET_FILE" && ! -L "$AG_SECRET_FILE" && $(stat -c '%a' "$AG_SECRET_FILE") == 600 && $(stat -c '%u' "$AG_SECRET_FILE") == 0 ]] || { log_err "$AG_SECRET_FILE 权限必须为 600。"; return 1; }
         source "$AG_SECRET_FILE"
         [[ "${SAVED_AG_NAME:-}" == "$AG_NAME" ]] || { log_err '本地 AG 密钥文件中的 AG 名与 config.sh 不一致。'; return 1; }
+        [[ -n "${SAVED_AG_CERT_NAME:-}" ]] && AG_CERT_NAME=$SAVED_AG_CERT_NAME
         if password_policy_ok "${CERT_PASSWORD:-}" && password_policy_ok "${AG_LOGIN_PASSWORD:-}"; then
             return 0
         fi
@@ -69,15 +84,7 @@ get_ag_secrets() {
     command -v openssl >/dev/null 2>&1 || { log_err '缺少 openssl。'; return 1; }
     cert_password="Ag!9_$(openssl rand -hex 24)Zz#"
     login_password="Lg!9_$(openssl rand -hex 24)Zz#"
-    (
-        umask 077
-        {
-            printf 'SAVED_AG_NAME=%q\n' "$AG_NAME"
-            printf 'CERT_PASSWORD=%q\n' "$cert_password"
-            printf 'AG_LOGIN_PASSWORD=%q\n' "$login_password"
-        } > "$AG_SECRET_FILE"
-    )
-    chmod 600 "$AG_SECRET_FILE"
+    save_ag_secrets "$cert_password" "$login_password" "$AG_CERT_NAME"
     source "$AG_SECRET_FILE"
     unset cert_password login_password
 }
@@ -288,7 +295,7 @@ IF SUSER_ID(N'$AG_LOGIN_NAME') IS NULL
 IF DATABASE_PRINCIPAL_ID(N'$AG_LOGIN_NAME') IS NULL
     CREATE USER [$AG_LOGIN_NAME] FOR LOGIN [$AG_LOGIN_NAME];
 IF NOT EXISTS (SELECT 1 FROM sys.certificates WHERE name = N'$AG_CERT_NAME')
-    CREATE CERTIFICATE [$AG_CERT_NAME] AUTHORIZATION [$AG_LOGIN_NAME] WITH SUBJECT = N'$AG_NAME HADR certificate';
+    CREATE CERTIFICATE [$AG_CERT_NAME] AUTHORIZATION [$AG_LOGIN_NAME] WITH SUBJECT = N'$AG_NAME HADR certificate', EXPIRY_DATE = '20991231';
 ELSE
     ALTER AUTHORIZATION ON CERTIFICATE::[$AG_CERT_NAME] TO [$AG_LOGIN_NAME];
 IF NOT EXISTS (SELECT 1 FROM sys.endpoints WHERE name = N'$AG_ENDPOINT_NAME')
@@ -1477,6 +1484,222 @@ uninstall_node() {
     log_warn '数据库文件和配置目录已保留；后续重新安装前请先完成备份与状态核查。'
 }
 
+check_ag_cert_expiry() {
+    local idx host name cert_out min_days warn_flag=0
+    find_sqlcmd || return 1
+    [[ -n "$SA_PASS" ]] || { log_err '尚未取得 SQL Server 凭据。'; return 1; }
+
+    for idx in "${!BM_NODE_IPS[@]}"; do
+        host=${BM_NODE_IPS[$idx]}
+        name=${BM_NODE_NAMES[$idx]}
+        printf '\n===== %s (%s) AG 端点证书状态 =====\n' "$name" "$host"
+        cert_out=$(SQLCMDPASSWORD="$SA_PASS" "$SQLCMD_BIN" \
+            -S "${host},${SQL_PORT}" -U "$SA_USER" -d master \
+            -C -b -V 11 -r 1 -W -s '|' -Q "SET NOCOUNT ON;
+SELECT
+    e.name AS EndpointName,
+    e.state_desc AS State,
+    ISNULL(c.name, '-') AS CertName,
+    ISNULL(CONVERT(VARCHAR(10), c.start_date, 23), '-') AS StartDate,
+    ISNULL(CONVERT(VARCHAR(10), c.expiry_date, 23), '-') AS ExpiryDate,
+    CASE WHEN c.expiry_date IS NULL THEN -1 ELSE DATEDIFF(DAY, GETDATE(), c.expiry_date) END AS DaysLeft
+FROM sys.database_mirroring_endpoints AS e
+LEFT JOIN sys.certificates AS c ON e.certificate_id = c.certificate_id
+ORDER BY e.name;") || { log_err "查询节点 $name ($host) 证书信息失败。"; return 1; }
+
+        if [[ $(printf '%s\n' "$cert_out" | wc -l) -gt 2 ]]; then
+            printf '%s\n' "$cert_out" | format_sql_table
+            min_days=$(sql_query "$host" master "SET NOCOUNT ON;
+SELECT ISNULL(MIN(DATEDIFF(DAY, GETDATE(), c.expiry_date)), 999999)
+FROM sys.database_mirroring_endpoints AS e
+JOIN sys.certificates AS c ON e.certificate_id = c.certificate_id
+WHERE e.name = $(sql_literal "$AG_ENDPOINT_NAME");" 2>/dev/null || echo 999999)
+            min_days=${min_days//[[:space:]]/}
+            if [[ "$min_days" =~ ^-?[0-9]+$ ]] && ((min_days < 90)); then
+                log_warn "节点 $name ($host) 的 AG 端点证书仅剩 ${min_days} 天到期，建议立即执行菜单 [17] 在线延期！"
+                warn_flag=1
+            fi
+        else
+            printf '(当前节点尚未创建 HADR 镜像端点)\n'
+        fi
+    done
+    ((warn_flag == 0)) && log_info '所有节点 AG 端点证书均在有效期内。' || true
+}
+
+rotate_ag_certificate() {
+    local primary primary_name expiry_date today_str old_cert new_cert
+    local cert_password_literal login_password_literal
+    local idx host name ep_exists cert_exists cert_file key_file drop_old
+
+    get_ag_secrets || return 1
+    primary=$(current_ag_primary_ip) || return 1
+    primary_name=''
+    for idx in "${!BM_NODE_IPS[@]}"; do
+        [[ "${BM_NODE_IPS[$idx]}" == "$primary" ]] && { primary_name=${BM_NODE_NAMES[$idx]}; break; }
+    done
+    [[ -n "$primary_name" ]] || { log_err '无法定位主节点 hostname。'; return 1; }
+
+    # 1. 展示当前证书状态，并确认全节点在线且已建好镜像端点
+    check_ag_cert_expiry || return 1
+    log_info '正在对所有裸机节点执行证书轮换前连通性与端点预检...'
+    for idx in "${!BM_NODE_IPS[@]}"; do
+        host=${BM_NODE_IPS[$idx]}
+        name=${BM_NODE_NAMES[$idx]}
+        ep_exists=$(sql_query "$host" master "SET NOCOUNT ON; SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.endpoints WHERE name = $(sql_literal "$AG_ENDPOINT_NAME")) THEN 1 ELSE 0 END;") || {
+            log_err "节点 $name ($host) 无法连接，为防止集群证书不一致已中止延期。"
+            return 1
+        }
+        [[ "${ep_exists//[[:space:]]/}" == 1 ]] || {
+            log_err "节点 $name ($host) 尚未创建端点 [$AG_ENDPOINT_NAME]，请先执行 [1] 创建 AG。"
+            return 1
+        }
+    done
+
+    # 2. 输入目标到期日期（默认 20991231）
+    today_str=$(date +%Y%m%d)
+    while true; do
+        read -r -p '请输入新证书到期日期 YYYYMMDD（直接回车默认 20991231，输入 q 取消）: ' expiry_date
+        [[ "${expiry_date,,}" == q ]] && return 0
+        expiry_date=${expiry_date:-20991231}
+        if [[ ! "$expiry_date" =~ ^[0-9]{8}$ ]] || ! date -d "$expiry_date" +%Y%m%d >/dev/null 2>&1; then
+            log_warn '日期格式无效，请输入 8 位合法日期（例如 20991231）。'
+            continue
+        fi
+        if ((10#$expiry_date <= 10#$today_str || 10#$expiry_date > 20991231)); then
+            log_warn "到期日期必须晚于今天 (${today_str}) 且不超过 20991231。"
+            continue
+        fi
+        break
+    done
+
+    # 3. 查询当前主节点旧证书名，并生成不冲突的新证书名
+    old_cert=$(sql_query "$primary" master "SET NOCOUNT ON;
+SELECT ISNULL(c.name, N'')
+FROM sys.database_mirroring_endpoints AS e
+JOIN sys.certificates AS c ON e.certificate_id = c.certificate_id
+WHERE e.name = $(sql_literal "$AG_ENDPOINT_NAME");") || return 1
+    old_cert=${old_cert//[[:space:]]/}
+
+    new_cert="ag_certificate_baremetal_${expiry_date}"
+    for host in "${BM_NODE_IPS[@]}"; do
+        cert_exists=$(sql_query "$host" master "SET NOCOUNT ON; SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.certificates WHERE name = $(sql_literal "$new_cert")) THEN 1 ELSE 0 END;") || return 1
+        if [[ "${cert_exists//[[:space:]]/}" == 1 ]]; then
+            new_cert="ag_certificate_baremetal_${expiry_date}_$(date -u +%H%M%S)"
+            break
+        fi
+    done
+
+    printf '\n即将执行的裸机 AG 证书在线延期/轮换计划：\n'
+    printf '  主节点     ：%s (%s)\n' "$primary_name" "$primary"
+    printf '  涉及节点   ：%s\n' "${BM_NODE_NAMES[*]}"
+    printf '  当前证书   ：%s\n' "${old_cert:-无}"
+    printf '  新证书名称 ：%s\n' "$new_cert"
+    printf '  新到期日期 ：%s\n\n' "$expiry_date"
+    confirm_exact 'ROTATE-AG-CERT' "确认在线轮换所有裸机节点的 AG 端点证书至 ${expiry_date}" || return 0
+
+    cert_password_literal=$(sql_literal "$CERT_PASSWORD")
+    login_password_literal=$(sql_literal "$AG_LOGIN_PASSWORD")
+
+    # 4. 在所有节点准备证书目录，在主节点创建并导出新证书
+    for host in "${BM_NODE_IPS[@]}"; do
+        ssh_run "$host" "install -d -o mssql -g mssql -m 0750 '$AG_CERT_DIR' && rm -f -- '$AG_CERT_DIR/$new_cert.cert' '$AG_CERT_DIR/$new_cert.key'" || return 1
+    done
+
+    log_info "1/4 在主节点 $primary_name ($primary) 创建并导出新证书 [$new_cert] (到期: ${expiry_date})..."
+    sql_run_text "$primary" "SET NOCOUNT ON;
+USE [master];
+IF NOT EXISTS (SELECT 1 FROM sys.symmetric_keys WHERE name = N'##MS_DatabaseMasterKey##')
+    CREATE MASTER KEY ENCRYPTION BY PASSWORD = $cert_password_literal;
+IF SUSER_ID(N'$AG_LOGIN_NAME') IS NULL
+    CREATE LOGIN [$AG_LOGIN_NAME] WITH PASSWORD = $login_password_literal, CHECK_POLICY = OFF;
+IF DATABASE_PRINCIPAL_ID(N'$AG_LOGIN_NAME') IS NULL
+    CREATE USER [$AG_LOGIN_NAME] FOR LOGIN [$AG_LOGIN_NAME];
+CREATE CERTIFICATE $(sql_ident "$new_cert") AUTHORIZATION [$AG_LOGIN_NAME]
+    WITH SUBJECT = N'$AG_NAME HADR certificate ${expiry_date}', EXPIRY_DATE = '$expiry_date';
+BACKUP CERTIFICATE $(sql_ident "$new_cert")
+TO FILE = N'$AG_CERT_DIR/$new_cert.cert'
+WITH PRIVATE KEY (FILE = N'$AG_CERT_DIR/$new_cert.key', ENCRYPTION BY PASSWORD = $cert_password_literal);" || return 1
+
+    # 5. 分发并导入到所有从节点（尚未切换端点，失败不影响线上同步）
+    cert_file=$(mktemp "$BM_RUN_TMP/${new_cert}.XXXXXX.cert")
+    key_file=$(mktemp "$BM_RUN_TMP/${new_cert}.XXXXXX.key")
+    chmod 600 "$cert_file" "$key_file"
+    scp_from "$primary" "$AG_CERT_DIR/$new_cert.cert" "$cert_file" || { rm -f -- "$cert_file" "$key_file"; return 1; }
+    scp_from "$primary" "$AG_CERT_DIR/$new_cert.key" "$key_file" || { rm -f -- "$cert_file" "$key_file"; return 1; }
+
+    log_info '2/4 将新证书分发并导入到所有从节点（尚未切换端点）...'
+    for idx in "${!BM_NODE_IPS[@]}"; do
+        host=${BM_NODE_IPS[$idx]}
+        name=${BM_NODE_NAMES[$idx]}
+        [[ "$host" == "$primary" ]] && continue
+
+        scp_to "$host" "$cert_file" "$AG_CERT_DIR/$new_cert.cert" || { rm -f -- "$cert_file" "$key_file"; return 1; }
+        scp_to "$host" "$key_file" "$AG_CERT_DIR/$new_cert.key" || { rm -f -- "$cert_file" "$key_file"; return 1; }
+        ssh_run "$host" "chown mssql:mssql '$AG_CERT_DIR/$new_cert.cert' '$AG_CERT_DIR/$new_cert.key' && chmod 600 '$AG_CERT_DIR/$new_cert.cert' '$AG_CERT_DIR/$new_cert.key'" || { rm -f -- "$cert_file" "$key_file"; return 1; }
+
+        sql_run_text "$host" "SET NOCOUNT ON;
+USE [master];
+IF NOT EXISTS (SELECT 1 FROM sys.symmetric_keys WHERE name = N'##MS_DatabaseMasterKey##')
+    CREATE MASTER KEY ENCRYPTION BY PASSWORD = $cert_password_literal;
+IF SUSER_ID(N'$AG_LOGIN_NAME') IS NULL
+    CREATE LOGIN [$AG_LOGIN_NAME] WITH PASSWORD = $login_password_literal, CHECK_POLICY = OFF;
+IF DATABASE_PRINCIPAL_ID(N'$AG_LOGIN_NAME') IS NULL
+    CREATE USER [$AG_LOGIN_NAME] FOR LOGIN [$AG_LOGIN_NAME];
+CREATE CERTIFICATE $(sql_ident "$new_cert") AUTHORIZATION [$AG_LOGIN_NAME]
+    FROM FILE = N'$AG_CERT_DIR/$new_cert.cert'
+    WITH PRIVATE KEY (FILE = N'$AG_CERT_DIR/$new_cert.key', DECRYPTION BY PASSWORD = $cert_password_literal);" || { rm -f -- "$cert_file" "$key_file"; return 1; }
+        log_info "  [OK] $name ($host) 已导入新证书 [$new_cert]。"
+    done
+    rm -f -- "$cert_file" "$key_file"
+
+    # 6. 全部节点导入成功后，统一在线切换镜像端点认证证书
+    log_info "3/4 在所有节点切换端点 [$AG_ENDPOINT_NAME] 使用新证书 [$new_cert]..."
+    for idx in "${!BM_NODE_IPS[@]}"; do
+        host=${BM_NODE_IPS[$idx]}
+        name=${BM_NODE_NAMES[$idx]}
+        sql_run_text "$host" "SET NOCOUNT ON;
+USE [master];
+ALTER ENDPOINT [$AG_ENDPOINT_NAME]
+    FOR DATA_MIRRORING (AUTHENTICATION = CERTIFICATE $(sql_ident "$new_cert"));
+GRANT CONNECT ON ENDPOINT::[$AG_ENDPOINT_NAME] TO [$AG_LOGIN_NAME];" || return 1
+        log_info "  [OK] $name ($host) 端点认证证书已切换。"
+    done
+
+    # 7. 持久化新证书名并清理各节点磁盘上的导出文件
+    AG_CERT_NAME=$new_cert
+    save_ag_secrets "$CERT_PASSWORD" "$AG_LOGIN_PASSWORD" "$AG_CERT_NAME"
+    for host in "${BM_NODE_IPS[@]}"; do
+        ssh_run "$host" "rm -f -- '$AG_CERT_DIR/$new_cert.cert' '$AG_CERT_DIR/$new_cert.key'" 2>/dev/null || true
+    done
+
+    log_info '4/4 等待 3 秒后复核证书到期时间与 AG 同步状态...'
+    sleep 3
+    check_ag_cert_expiry || true
+    show_status || true
+
+    # 8. 可选清理旧证书
+    if [[ -n "$old_cert" && "$old_cert" != "$new_cert" ]]; then
+        printf '\n'
+        read -r -p "新证书已生效，是否从所有节点删除旧证书 [$old_cert]？(Y/n): " drop_old
+        if [[ "${drop_old,,}" != n ]]; then
+            for idx in "${!BM_NODE_IPS[@]}"; do
+                host=${BM_NODE_IPS[$idx]}
+                name=${BM_NODE_NAMES[$idx]}
+                sql_run_text "$host" "SET NOCOUNT ON;
+USE [master];
+IF EXISTS (SELECT 1 FROM sys.certificates WHERE name = $(sql_literal "$old_cert"))
+   AND NOT EXISTS (
+       SELECT 1 FROM sys.database_mirroring_endpoints AS e
+       JOIN sys.certificates AS c ON e.certificate_id = c.certificate_id
+       WHERE c.name = $(sql_literal "$old_cert")
+   )
+    DROP CERTIFICATE $(sql_ident "$old_cert");" || log_warn "清理 $name ($host) 旧证书 [$old_cert] 失败，可稍后手动删除。"
+            done
+            log_info "旧证书 [$old_cert] 已从所有节点清理。"
+        fi
+    fi
+}
+
 main_menu() {
     local choice
     while true; do
@@ -1497,6 +1720,8 @@ main_menu() {
             ' [13] 登记并部署新从节点（支持中断续跑）' \
             ' [14] 卸载节点 SQL Server 软件包（保留数据）' \
             ' [15] 修改 AG 副本同步模式（同步 <-> 异步）' \
+            ' [16] 查询 AG 证书到期时间' \
+            ' [17] 自动延期/轮换 AG 证书（默认延至 2099-12-31）' \
             '  [0] 退出'
         read -r -p '选择操作: ' choice
         case "$choice" in
@@ -1515,6 +1740,8 @@ main_menu() {
             13) register_secondary_node || log_warn '新节点登记未完成。' ;;
             14) uninstall_node || log_warn '卸载未完成。' ;;
             15) modify_replica_sync_mode || log_warn '同步模式修改未完成。' ;;
+            16) check_ag_cert_expiry || log_warn '证书到期时间查询未完成。' ;;
+            17) rotate_ag_certificate || log_warn '证书延期/轮换未完成。' ;;
             0) unset SA_PASS CERT_PASSWORD AG_LOGIN_PASSWORD; exit 0 ;;
             *) log_warn '无效选择。' ;;
         esac

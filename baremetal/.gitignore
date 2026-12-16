@@ -1,5 +1,0 @@
-servers/nodes.tsv
-logs/*
-state/*
-!logs/.gitkeep
-!state/.gitkeep

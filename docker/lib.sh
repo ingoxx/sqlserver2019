@@ -315,7 +315,10 @@ scp_from() {
 confirm_exact() {
     local expected=$1 prompt=$2 answer
     read -r -p "$prompt (输入 $expected 确认): " answer
-    [[ "$answer" == "$expected" ]]
+    if [[ "$answer" != "$expected" ]]; then
+        log_warn "确认口令不匹配（需输入: $expected，实际输入: ${answer:-空}），已取消本次操作。"
+        return 1
+    fi
 }
 
 load_nodes() {
